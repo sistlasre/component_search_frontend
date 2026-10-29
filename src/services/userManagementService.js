@@ -16,6 +16,14 @@ const generateSessionId = () => {
   return Math.random().toString(36).slice(2) + Date.now().toString(36);
 };
 
+export const getExistingSessionId = () => {
+  try {
+    return localStorage.getItem(SESSION_ID_STORAGE_KEY) || null;
+  } catch {
+    return null;
+  }
+};
+
 export const getOrCreateSessionId = () => {
   try {
     let id = localStorage.getItem(SESSION_ID_STORAGE_KEY);
@@ -58,10 +66,9 @@ class ApiService {
           }
         }
 
-        // Always attach the session id so cart/order endpoints can resolve
-        // an anonymous cart owner when no bearer token is present.
+        // Reuse shopping state, but do not create it for unrelated requests.
         try {
-          const sessionId = getOrCreateSessionId();
+          const sessionId = getExistingSessionId();
           if (sessionId) {
             config.headers['X-Session-Id'] = sessionId;
           }

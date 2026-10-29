@@ -1,35 +1,34 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
-import { apiService, getOrCreateSessionId } from '../services/userManagementService';
+import React, { createContext, useCallback, useContext, useRef, useState } from 'react';
+import { apiService, getExistingSessionId, getOrCreateSessionId } from '../services/userManagementService';
 
 const SessionContext = createContext();
 
 export const SessionProvider = ({ children }) => {
-  const [sessionId, setSessionId] = useState(() => getOrCreateSessionId());
+  const [sessionId, setSessionId] = useState(getExistingSessionId);
+  const registrationRef = useRef(null);
 
-  useEffect(() => {
-    // Fire-and-forget: register/refresh the session row. Failures are
-    // non-fatal — the local id is still usable for queuing cart mutations
-    // and will get registered on the next successful call.
-    let cancelled = false;
-    const register = async () => {
-      try {
-        const resp = await apiService.ensureSession();
-        if (!cancelled && resp?.data?.session?.session_id) {
-          setSessionId(resp.data.session.session_id);
+  // Register only when shopping needs a session. Share concurrent calls and
+  // retain successful registration for this mount; failed calls can retry.
+  const ensureSession = useCallback(() => {
+    if (!registrationRef.current) {
+      const id = getOrCreateSessionId();
+      setSessionId(id);
+      registrationRef.current = (async () => {
+        try {
+          await apiService.ensureSession();
+        } catch (err) {
+          registrationRef.current = null;
+          // eslint-disable-next-line no-console
+          console.warn('Session registration failed:', err?.message || err);
         }
-      } catch (err) {
-        // eslint-disable-next-line no-console
-        console.warn('Session registration failed:', err?.message || err);
-      }
-    };
-    register();
-    return () => {
-      cancelled = true;
-    };
+        return id;
+      })();
+    }
+    return registrationRef.current;
   }, []);
 
   return (
-    <SessionContext.Provider value={{ sessionId }}>
+    <SessionContext.Provider value={{ sessionId, ensureSession }}>
       {children}
     </SessionContext.Provider>
   );

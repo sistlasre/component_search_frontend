@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
-import { apiService, getOrCreateSessionId } from '../services/userManagementService';
+import { apiService, getExistingSessionId } from '../services/userManagementService';
 import { useAuth } from './AuthContext';
+import { useSession } from './SessionContext';
 
 const CartContext = createContext();
 
@@ -93,11 +94,12 @@ const toServerItem = (it) => {
 };
 
 export const CartProvider = ({ children }) => {
-  const { user } = useAuth();
+  const { user, loading: authLoading } = useAuth();
+  const { ensureSession } = useSession();
   const [cartItems, setCartItems] = useState(loadCart);
   const [syncing, setSyncing] = useState(false);
-  const mountedRef = useRef(false);
-  const lastUserIdRef = useRef(user ? (user.user_id || user.username) : null);
+  const lastUserIdRef = useRef(undefined);
+  const userId = user ? (user.user_id || user.username) : null;
 
   // --- Local cache helpers --------------------------------------------------
   const persist = useCallback((items) => {
@@ -111,11 +113,28 @@ export const CartProvider = ({ children }) => {
   // items on every reload. If the server call fails, we fall back to the
   // local cache so the UI still renders something.
   useEffect(() => {
+    if (authLoading) return;
+    const previousUserId = lastUserIdRef.current;
+    lastUserIdRef.current = userId;
+    if (previousUserId && !userId) {
+      persist([]);
+      setSyncing(false);
+      return;
+    }
+    const existingSessionId = getExistingSessionId();
+    // New anonymous page views have no server cart to restore.
+    if (!userId && !existingSessionId) return;
     let cancelled = false;
 
     const loadFromServer = async () => {
       setSyncing(true);
       try {
+        if (existingSessionId) await ensureSession();
+        if (cancelled) return;
+        if (previousUserId === null && userId && existingSessionId) {
+          await apiService.mergeCart(existingSessionId);
+          if (cancelled) return;
+        }
         const resp = await apiService.getCart();
         const remote = (resp.data?.cart?.items || []).map(fromServerItem);
         if (!cancelled) {
@@ -125,7 +144,6 @@ export const CartProvider = ({ children }) => {
         console.warn('Cart load failed, keeping local cache:', err?.message || err);
       } finally {
         if (!cancelled) setSyncing(false);
-        mountedRef.current = true;
       }
     };
 
@@ -133,7 +151,7 @@ export const CartProvider = ({ children }) => {
     return () => {
       cancelled = true;
     };
-  }, [persist]);
+  }, [authLoading, userId, persist, ensureSession]);
 
   // --- Mutations (optimistic local update, then background sync) -----------
   const addToCart = useCallback(async (item) => {
@@ -189,21 +207,23 @@ export const CartProvider = ({ children }) => {
       : [...current, mergedItem];
     persist(updated);
     try {
+      await ensureSession();
       await apiService.addCartItem(toServerItem(mergedItem));
     } catch (err) {
       console.warn('addCartItem sync failed:', err?.message || err);
     }
-  }, [persist]);
+  }, [persist, ensureSession]);
 
   const removeFromCart = useCallback(async (partNumber) => {
     const updated = loadCart().filter((i) => i.partNumber !== partNumber);
     persist(updated);
     try {
+      await ensureSession();
       await apiService.removeCartItem(partNumber);
     } catch (err) {
       console.warn('removeCartItem sync failed:', err?.message || err);
     }
-  }, [persist]);
+  }, [persist, ensureSession]);
 
   const updateQuantity = useCallback(async (partNumber, quantity) => {
     if (quantity < 1) return;
@@ -220,6 +240,7 @@ export const CartProvider = ({ children }) => {
     });
     persist(updated);
     try {
+      await ensureSession();
       // Send the full item so unit_price/price_breaks stay in sync server-side.
       const updatedItem = updated.find((i) => i.partNumber === partNumber);
       if (updatedItem) {
@@ -230,54 +251,39 @@ export const CartProvider = ({ children }) => {
     } catch (err) {
       console.warn('updateCartItem sync failed:', err?.message || err);
     }
-  }, [persist]);
+  }, [persist, ensureSession]);
 
   const clearCart = useCallback(async () => {
     persist([]);
     try {
+      await ensureSession();
       await apiService.clearRemoteCart();
     } catch (err) {
       console.warn('clearRemoteCart sync failed:', err?.message || err);
     }
-  }, [persist]);
+  }, [persist, ensureSession]);
 
-  // Called by AuthContext immediately after a successful login so the
-  // anonymous session cart is merged into the authenticated user's cart.
+  // Explicit refresh/merge helper for consumers that need reconciliation.
   const mergeSessionCartIntoUserCart = useCallback(async () => {
     try {
-      const sessionId = getOrCreateSessionId();
-      await apiService.mergeCart(sessionId);
+      const sessionId = getExistingSessionId();
+      if (sessionId) {
+        await ensureSession();
+        await apiService.mergeCart(sessionId);
+      }
       const resp = await apiService.getCart();
       const merged = (resp.data?.cart?.items || []).map(fromServerItem);
       persist(merged);
     } catch (err) {
       console.warn('mergeSessionCartIntoUserCart failed:', err?.message || err);
     }
-  }, [persist]);
+  }, [persist, ensureSession]);
 
-  // Called by AuthContext on logout: reset local cart since the user's cart
-  // is server-owned and an anonymous session cart should start empty.
+  // Reset only the local mirror; never delete the authenticated server cart.
   const resetLocalCart = useCallback(() => {
     persist([]);
   }, [persist]);
 
-  // Watch for login/logout transitions and reconcile the cart accordingly.
-  useEffect(() => {
-    const currentId = user ? (user.user_id || user.username) : null;
-    const prevId = lastUserIdRef.current;
-    if (!mountedRef.current) {
-      lastUserIdRef.current = currentId;
-      return;
-    }
-    if (!prevId && currentId) {
-      // Anonymous -> authenticated: merge session cart into user cart
-      mergeSessionCartIntoUserCart();
-    } else if (prevId && !currentId) {
-      // Authenticated -> anonymous: clear local cache; new session cart starts empty
-      resetLocalCart();
-    }
-    lastUserIdRef.current = currentId;
-  }, [user, mergeSessionCartIntoUserCart, resetLocalCart]);
 
   const cartCount = cartItems.length;
 
