@@ -7,6 +7,7 @@ const HOP_HEADERS = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
   'te', 'trailer', 'transfer-encoding', 'upgrade', 'proxy-connection',
 ]);
+const ROUTING_QUERY_KEYS = new Set(['__catalog_path', 'catalogPath']);
 const IDENTITY_HEADERS = new Set([
   'forwarded', 'x-real-ip', 'x-client-ip', 'client-ip', 'true-client-ip',
   'cf-connecting-ip', 'fastly-client-ip', 'x-cluster-client-ip',
@@ -33,9 +34,20 @@ function requestTarget(req) {
   const pathname = queryAt < 0 ? req.url : req.url.slice(0, queryAt);
   const rawQuery = queryAt < 0 ? '' : req.url.slice(queryAt + 1);
   // Vercel may expose either the browser URL or the internal rewrite URL.
-  // Keep original query bytes whenever present and never forward routing metadata.
-  const query = rawQuery.split('&').filter((entry) =>
-    decodeURIComponent(entry.split('=', 1)[0]) !== '__catalog_path').join('&');
+  // Captured rewrite parameters are not product filters. Vercel can expose
+  // real search parameters in req.query even when req.url contains only the
+  // internal destination. Preserve raw values and append only missing keys.
+  const queryParts = rawQuery ? rawQuery.split('&').filter((entry) =>
+    !ROUTING_QUERY_KEYS.has(decodeURIComponent(entry.split('=', 1)[0].replace(/\+/g, ' ')))) : [];
+  const present = new Set(new URLSearchParams(queryParts.join('&')).keys());
+  for (const [name, value] of Object.entries(req.query || {})) {
+    if (ROUTING_QUERY_KEYS.has(name) || present.has(name) || value === undefined) continue;
+    for (const item of Array.isArray(value) ? value : [value]) {
+      if (typeof item !== 'string') throw new Error('Invalid query parameter');
+      queryParts.push(`${encodeURIComponent(name)}=${encodeURIComponent(item)}`);
+    }
+  }
+  const query = queryParts.join('&');
   if (pathname !== '/api/catalog-proxy') {
     return backendTarget(pathname + (query ? `?${query}` : ''));
   }

@@ -77,6 +77,61 @@ test('signature matches the exact newline contract, uppercase method, encoded st
   assert.equal(headers['x-rate-limit-ip'], '2001:db8::1');
 });
 
+test('Vercel captures never become filters and query-object filters/pagination survive', () => {
+  for (const prefix of ['cs', 'cyclops_search']) {
+    const target = requestTarget({
+      url: `/api/catalog-proxy?__catalog_path=/${prefix}/search&catalogPath=search`,
+      query: {
+        __catalog_path: `/${prefix}/search`, catalogPath: 'search',
+        q: 'LM358', category: 'Integrated Circuits', subcategory: 'Linear/Amplifiers',
+        manufacturer: 'TI||ST', size: '50', from: '100', package_case: ['SOIC', 'DIP'],
+      },
+    });
+    const url = new URL(`https://${target.hostname}${target.path}`);
+    assert.equal(url.pathname, `/prod/${prefix}/search`);
+    assert.equal(url.searchParams.get('q'), 'LM358');
+    assert.equal(url.searchParams.get('category'), 'Integrated Circuits');
+    assert.equal(url.searchParams.get('subcategory'), 'Linear/Amplifiers');
+    assert.equal(url.searchParams.get('manufacturer'), 'TI||ST');
+    assert.equal(url.searchParams.get('size'), '50');
+    assert.equal(url.searchParams.get('from'), '100');
+    assert.deepEqual(url.searchParams.getAll('package_case'), ['SOIC', 'DIP']);
+    assert.equal(url.searchParams.has('catalogPath'), false);
+    assert.equal(url.searchParams.has('__catalog_path'), false);
+  }
+  const target = requestTarget({
+    url: '/api/cs/search?q=A%2BB&manufacturer=TI%7C%7CST&x=1&x=2&catalogPath=search',
+    query: { q: 'A+B', manufacturer: 'TI||ST', x: ['1', '2'], size: '25', catalogPath: 'search' },
+  });
+  assert.equal(target.path, '/prod/cs/search?q=A%2BB&manufacturer=TI%7C%7CST&x=1&x=2&size=25');
+});
+
+test('Vercel search query-object handoff reaches the backend without a bogus catalogPath filter', async (t) => {
+  env(t);
+  const upstreamPort = await listen(t, (req, res) => {
+    const url = new URL(req.url, 'http://backend.test');
+    const valid = url.searchParams.get('q') === 'LM358' &&
+      url.searchParams.get('size') === '1' && url.searchParams.get('from') === '0' &&
+      !url.searchParams.has('catalogPath') && !url.searchParams.has('__catalog_path');
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ total: valid ? 131 : 0, results: valid ? [{ part_number: 'LM358' }] : [] }));
+  });
+  const proxy = createProxy((options, callback) =>
+    http.request({ ...options, hostname: '127.0.0.1', port: upstreamPort }, callback));
+  const port = await listen(t, async (req, res) => {
+    req.query = {
+      __catalog_path: '/cs/search', catalogPath: 'search', q: 'LM358', size: '1', from: '0',
+    };
+    req.url = '/api/catalog-proxy?__catalog_path=/cs/search&catalogPath=search';
+    await proxy(req, res);
+  });
+  const result = await call(port, '/api/cs/search?q=LM358&size=1&from=0', 'GET',
+    { 'x-vercel-forwarded-for': '203.0.113.8' });
+  assert.equal(result.status, 200);
+  assert.equal(JSON.parse(result.body).total, 131);
+  assert.equal(JSON.parse(result.body).results[0].part_number, 'LM358');
+});
+
 test('named proxy accepts original or rewritten URLs without leaking route metadata', () => {
   for (const prefix of ['cs', 'cyclops_search']) {
     assert.deepEqual(requestTarget({
