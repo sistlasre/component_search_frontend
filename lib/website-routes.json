@@ -1,0 +1,17 @@
+{
+  "search": [
+    "POST /inventory/quantities"
+  ],
+  "locator": [
+    "GET /cs/categories",
+    "GET /cs/category/{category+}",
+    "GET /cs/manufacturers",
+    "GET /cs/search",
+    "GET /cs/part/{partId+}",
+    "GET /cyclops_search/categories",
+    "GET /cyclops_search/category/{category+}",
+    "GET /cyclops_search/manufacturers",
+    "GET /cyclops_search/search",
+    "GET /cyclops_search/part/{partId+}"
+  ]
+}

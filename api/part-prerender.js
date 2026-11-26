@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const { signHeaders, unavailable } = require('../lib/rate-limit');
 
 const API_BASE = 'https://obkg1pw61g.execute-api.us-west-2.amazonaws.com/prod/cs';
 const BASE_URL = 'https://www.componentsearch.com';
@@ -26,22 +27,29 @@ module.exports = async (req, res) => {
   try {
     html = fs.readFileSync(htmlPath, 'utf8');
   } catch {
-    res.status(500).send('index.html not found');
-    return;
+    return unavailable(res);
   }
 
   const { partId } = req.query;
-  if (!partId) {
-    res.setHeader('Content-Type', 'text/html');
-    return res.send(html);
+  if (typeof partId !== 'string' || !partId || partId === '.' || partId === '..') {
+    return unavailable(res, 400, 'Invalid part ID');
   }
 
   try {
-    const apiRes = await fetch(
-      `${API_BASE}/part/${encodeURIComponent(partId)}`
-    );
+    const rawPath = `/cs/part/${encodeURIComponent(partId)}`;
+    const apiRes = await fetch(`${API_BASE}/part/${encodeURIComponent(partId)}`, {
+      method: 'GET',
+      headers: signHeaders({ ip: '127.0.0.1', kind: 'prerender', method: 'GET', rawPath }),
+      signal: AbortSignal.timeout(29000),
+      redirect: 'manual',
+    });
+    if (apiRes.status === 404) return unavailable(res, 404, 'Part not found');
     if (!apiRes.ok) throw new Error(`API responded ${apiRes.status}`);
     const apiData = await apiRes.json();
+    if (!apiData || !apiData.part_data || typeof apiData.part_data !== 'object' ||
+        Array.isArray(apiData.part_data) || Object.keys(apiData.part_data).length === 0) {
+      throw new Error('Invalid part response');
+    }
 
     const raw = apiData.part_data || {};
     const pricingInfo = apiData.part_pricing_info || [];
@@ -218,10 +226,9 @@ module.exports = async (req, res) => {
     ].join('\n    ');
 
     html = html.replace('</head>', `    ${injected}\n  </head>`);
-  } catch (err) {
-    // On any failure, serve the unmodified SPA HTML so the page still works
-    // client-side. The meta tags will just be the defaults.
-    console.error('Part prerender error:', err);
+  } catch {
+    // A backend outage must not become cached, generic SEO HTML.
+    return unavailable(res);
   }
 
   // Cache on Vercel's CDN for 1 hour, serve stale up to 24h while revalidating.

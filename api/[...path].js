@@ -1,0 +1,134 @@
+const https = require('node:https');
+const { pipeline } = require('node:stream');
+const { clientIp, signHeaders, unavailable } = require('../lib/rate-limit');
+const { isCatalogRequest } = require('../lib/catalog-scope');
+
+const HOP_HEADERS = new Set([
+  'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
+  'te', 'trailer', 'transfer-encoding', 'upgrade', 'proxy-connection',
+]);
+const IDENTITY_HEADERS = new Set([
+  'forwarded', 'x-real-ip', 'x-client-ip', 'client-ip', 'true-client-ip',
+  'cf-connecting-ip', 'fastly-client-ip', 'x-cluster-client-ip',
+  'x-envoy-external-address',
+]);
+
+function filterHeaders(headers) {
+  const blocked = new Set(HOP_HEADERS);
+  for (const token of String(headers.connection || '').toLowerCase().split(',')) {
+    blocked.add(token.trim());
+  }
+  const result = {};
+  for (const [key, value] of Object.entries(headers)) {
+    const name = key.toLowerCase();
+    if (value === undefined || blocked.has(name) || name === 'host' ||
+        IDENTITY_HEADERS.has(name) || /^x-(?:rate-limit-|forwarded-|vercel-|amzn-)/.test(name)) continue;
+    result[name] = value;
+  }
+  return result;
+}
+
+function backendTarget(url) {
+  // Keep the encoded path unchanged for both the wire and the signature.
+  // Only the query and the API Gateway stage are excluded from the signature.
+  if (typeof url !== 'string' || !url.startsWith('/api/') ||
+      /[^\x21-\x7e]|#|\\/.test(url) || /%(?![0-9a-f]{2})/i.test(url)) {
+    throw new Error('Invalid API path');
+  }
+  const queryAt = url.indexOf('?');
+  const pathname = queryAt < 0 ? url : url.slice(0, queryAt);
+  const query = queryAt < 0 ? '' : url.slice(queryAt);
+  const rawPath = pathname.slice(4);
+  if (decodeURIComponent(rawPath).split('/').some((part) => part === '.' || part === '..')) {
+    throw new Error('Invalid API path');
+  }
+  const locator = /^\/(?:cs|cyclops_search)(?:\/|$)/.test(rawPath);
+  return {
+    hostname: locator
+      ? 'obkg1pw61g.execute-api.us-west-2.amazonaws.com'
+      : 'e1hygwwcle.execute-api.us-west-2.amazonaws.com',
+    path: `${locator ? '/prod' : '/dev'}${rawPath}${query}`,
+    rawPath,
+  };
+}
+
+function publicLocation(value, target) {
+  if (typeof value !== 'string') return value;
+  try {
+    const url = new URL(value, `https://${target.hostname}${target.path}`);
+    const stage = target.hostname.startsWith('obkg1pw61g.') ? '/prod' : '/dev';
+    if (url.protocol === 'https:' && url.hostname === target.hostname &&
+        (url.pathname === stage || url.pathname.startsWith(`${stage}/`))) {
+      return `/api${url.pathname.slice(stage.length)}${url.search}${url.hash}`;
+    }
+  } catch {
+    // Leave unrelated upstream redirect semantics unchanged.
+  }
+  return value;
+}
+
+function createProxy(request = https.request) {
+  return async function proxy(req, res) {
+    let target;
+    try {
+      target = backendTarget(req.url);
+    } catch {
+      return unavailable(res, 400, 'Invalid API path');
+    }
+    const protectedRequest = isCatalogRequest(req.method, target.rawPath);
+    let headers;
+    try {
+      headers = {
+        ...filterHeaders(req.headers),
+        ...(protectedRequest
+          ? signHeaders({ ip: clientIp(req), method: req.method, rawPath: target.rawPath })
+          : {}),
+      };
+    } catch {
+      return unavailable(res);
+    }
+    // Unrelated requests do not depend on the signing secret or inherit
+    // catalog-specific cache overrides.
+    if (protectedRequest) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('CDN-Cache-Control', 'no-store');
+      res.setHeader('Vercel-CDN-Cache-Control', 'no-store');
+    }
+    try {
+      await new Promise((resolve) => {
+        const upstream = request({
+          hostname: target.hostname,
+          path: target.path,
+          method: req.method,
+          headers,
+        }, (response) => {
+          res.statusCode = response.statusCode;
+          for (const [name, value] of Object.entries(filterHeaders(response.headers))) {
+            if (!protectedRequest || !['cache-control', 'cdn-cache-control', 'vercel-cdn-cache-control'].includes(name)) {
+              res.setHeader(name, name === 'location' ? publicLocation(value, target) : value);
+            }
+          }
+          pipeline(response, res, () => resolve());
+        });
+        upstream.setTimeout(29000, () => upstream.destroy(new Error('Upstream timeout')));
+        upstream.on('error', () => {
+          if (!res.headersSent) unavailable(res);
+          else res.destroy();
+          resolve();
+        });
+        req.on('aborted', () => upstream.destroy());
+        // Forward the raw stream rather than serializing Vercel's parsed body.
+        pipeline(req, upstream, () => {});
+      });
+    } catch {
+      if (!res.headersSent) unavailable(res);
+      else res.destroy();
+    }
+  };
+}
+
+module.exports = createProxy();
+module.exports.createProxy = createProxy;
+module.exports.backendTarget = backendTarget;
+module.exports.filterHeaders = filterHeaders;
+module.exports.publicLocation = publicLocation;

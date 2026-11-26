@@ -28,7 +28,11 @@
     }
   ],
   "functions": {
+    "api/\\[...path\\].js": {
+      "maxDuration": 40
+    },
     "api/part-prerender.js": {
+      "maxDuration": 40,
       "includeFiles": "build/index.html"
     },
     "api/contact-download.js": {
@@ -50,12 +54,12 @@
       "destination": "/api/contact-download?contactId=:contactId"
     },
     {
-      "source": "/api/cs/:path*",
-      "destination": "https://obkg1pw61g.execute-api.us-west-2.amazonaws.com/prod/cs/:path*"
+      "source": "/api/cs/:path((?!(?:categories|manufacturers|search)/?$|category/|part/).*)",
+      "destination": "https://obkg1pw61g.execute-api.us-west-2.amazonaws.com/prod/cs/:path"
     },
     {
-      "source": "/api/:path*",
-      "destination": "https://e1hygwwcle.execute-api.us-west-2.amazonaws.com/dev/:path*"
+      "source": "/api/:path((?!cs(?:/|$)|cyclops_search(?:/|$)|inventory/quantities/?$|part-prerender(?:/|$)|contact-download(?:/|$)).*)",
+      "destination": "https://e1hygwwcle.execute-api.us-west-2.amazonaws.com/dev/:path"
     }
   ]
 }

@@ -1,5 +1,5 @@
 // API Service for Component Search
-const API_BASE_URL = process.env.REACT_APP_OLD_CS_API_URL || '/api/cs';
+import { CATALOG_API_BASE_URL as API_BASE_URL } from './apiConfig';
 
 /**
  * Fetch all categories with their counts

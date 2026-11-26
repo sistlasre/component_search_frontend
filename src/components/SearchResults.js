@@ -6,6 +6,7 @@ import { faFilter, faSort, faTimes, faChevronLeft, faChevronRight, faChevronDown
 import SEO from './SEO';
 import SearchBar from './SearchBar';
 import { apiService } from '../services/userManagementService';
+import { CATALOG_API_BASE_URL } from '../services/apiConfig';
 
 const SearchResults = () => {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -54,7 +55,7 @@ const SearchResults = () => {
 
   // Build API URL with all parameters from URL
   const buildApiUrl = useCallback(() => {
-    const baseUrl = 'https://obkg1pw61g.execute-api.us-west-2.amazonaws.com/prod/cs/search';
+    const baseUrl = `${CATALOG_API_BASE_URL}/search`;
     const params = new URLSearchParams();
 
     // Either category OR q is required
