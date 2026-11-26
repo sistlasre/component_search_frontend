@@ -28,7 +28,7 @@
     }
   ],
   "functions": {
-    "api/\\[...path\\].js": {
+    "api/catalog-proxy.js": {
       "maxDuration": 40
     },
     "api/part-prerender.js": {
@@ -54,11 +54,23 @@
       "destination": "/api/contact-download?contactId=:contactId"
     },
     {
-      "source": "/api/cs/:path((?!(?:categories|manufacturers|search)/?$|category/|part/).*)",
-      "destination": "https://obkg1pw61g.execute-api.us-west-2.amazonaws.com/prod/cs/:path"
+      "source": "/api/cs/:catalogPath(categories|manufacturers|search|category/.+|part/.+)",
+      "destination": "/api/catalog-proxy?__catalog_path=/cs/:catalogPath"
     },
     {
-      "source": "/api/:path((?!cs(?:/|$)|cyclops_search(?:/|$)|inventory/quantities/?$|part-prerender(?:/|$)|contact-download(?:/|$)).*)",
+      "source": "/api/cyclops_search/:catalogPath(categories|manufacturers|search|category/.+|part/.+)",
+      "destination": "/api/catalog-proxy?__catalog_path=/cyclops_search/:catalogPath"
+    },
+    {
+      "source": "/api/inventory/quantities",
+      "destination": "/api/catalog-proxy?__catalog_path=/inventory/quantities"
+    },
+    {
+      "source": "/api/cs/:path*",
+      "destination": "https://obkg1pw61g.execute-api.us-west-2.amazonaws.com/prod/cs/:path*"
+    },
+    {
+      "source": "/api/:path((?!part-prerender(?:/|$)|contact-download(?:/|$)|catalog-proxy(?:/|$)).*)",
       "destination": "https://e1hygwwcle.execute-api.us-west-2.amazonaws.com/dev/:path"
     }
   ]

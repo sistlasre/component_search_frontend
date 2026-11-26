@@ -7,7 +7,7 @@ const { Writable } = require('node:stream');
 const { once } = require('node:events');
 const { clientIp, signHeaders } = require('../lib/rate-limit');
 const { isCatalogRequest } = require('../lib/catalog-scope');
-const { backendTarget, filterHeaders, createProxy, publicLocation } = require('../api/[...path]');
+const { backendTarget, requestTarget, filterHeaders, createProxy, publicLocation } = require('../api/catalog-proxy');
 const prerender = require('../api/part-prerender');
 const secret = 'offline-test-only-signing-key-32-characters';
 
@@ -75,6 +75,76 @@ test('signature matches the exact newline contract, uppercase method, encoded st
   assert.equal(headers['x-rate-limit-timestamp'], '1700000000');
   assert.equal(headers['x-rate-limit-kind'], 'client');
   assert.equal(headers['x-rate-limit-ip'], '2001:db8::1');
+});
+
+test('named proxy accepts original or rewritten URLs without leaking route metadata', () => {
+  for (const prefix of ['cs', 'cyclops_search']) {
+    assert.deepEqual(requestTarget({
+      url: `/api/${prefix}/search?q=a?b&x=1&x=2&__catalog_path=ignored`,
+    }), backendTarget(`/api/${prefix}/search?q=a?b&x=1&x=2`));
+    for (const endpoint of ['categories', 'manufacturers', 'search']) {
+      const query = new URLSearchParams({ __catalog_path: `/${prefix}/${endpoint}` });
+      assert.deepEqual(requestTarget({ url: `/api/catalog-proxy?${query}&q=LM358` }),
+        backendTarget(`/api/${prefix}/${endpoint}?q=LM358`));
+    }
+    const query = new URLSearchParams({ __catalog_path: `/${prefix}/part/a/b c` });
+    assert.deepEqual(requestTarget({ url: `/api/catalog-proxy?${query}&pi=a%2Bb%3D` }),
+      backendTarget(`/api/${prefix}/part/a%2Fb%20c?pi=a%2Bb%3D`));
+  }
+  assert.deepEqual(requestTarget({
+    url: '/api/catalog-proxy?x=1&x=2',
+    query: { __catalog_path: '/inventory/quantities' },
+  }), backendTarget('/api/inventory/quantities?x=1&x=2'));
+  for (const url of [
+    '/api/catalog-proxy', '/api/catalog-proxy?__catalog_path=/user',
+    '/api/catalog-proxy?__catalog_path=https://example.test',
+    '/api/catalog-proxy?__catalog_path=/cs/search&__catalog_path=/cs/categories',
+  ]) assert.throws(() => requestTarget({ url }));
+});
+
+test('configured catalog rewrites invoke the named function and sign the backend path', async (t) => {
+  env(t);
+  const config = JSON.parse(fs.readFileSync(require.resolve('../vercel.json'), 'utf8'));
+  const upstreamPort = await listen(t, (req, res) => {
+    assert.equal(req.headers['x-rate-limit-kind'], 'client');
+    assert.equal(req.url.includes('__catalog_path'), false);
+    const [rawPath] = req.url.replace(/^\/(?:prod|dev)/, '').split('?');
+    const expected = signHeaders({
+      ip: '203.0.113.8', method: req.method, rawPath,
+      timestamp: Number(req.headers['x-rate-limit-timestamp']),
+    }, secret);
+    assert.equal(req.headers['x-rate-limit-signature'], expected['x-rate-limit-signature']);
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ path: req.url }));
+  });
+  const proxy = createProxy((options, callback) =>
+    http.request({ ...options, hostname: '127.0.0.1', port: upstreamPort }, callback));
+  const port = await listen(t, async (req, res) => {
+    const original = new URL(req.url, 'http://localhost');
+    const route = config.rewrites.find((candidate) => candidate.destination.startsWith('/api/catalog-proxy') &&
+      new RegExp(`^${candidate.source.replace(':catalogPath', '')}$`).test(original.pathname));
+    assert.ok(route, original.pathname);
+    const capture = original.pathname.match(new RegExp(`^${route.source.replace(':catalogPath', '')}$`));
+    const destination = route.destination.replace(':catalogPath', capture[1] ? decodeURIComponent(capture[1]) : '');
+    const metadata = destination.slice(destination.indexOf('__catalog_path=') + '__catalog_path='.length);
+    const query = new URLSearchParams(original.search);
+    query.set('__catalog_path', metadata);
+    req.url = `/api/catalog-proxy?${query}`;
+    await proxy(req, res);
+  });
+  for (const [method, path, expected] of [
+    ['GET', '/api/cs/categories', '/prod/cs/categories'],
+    ['GET', '/api/cs/manufacturers', '/prod/cs/manufacturers'],
+    ['GET', '/api/cs/search?q=LM358&size=1', '/prod/cs/search?q=LM358&size=1'],
+    ['GET', '/api/cs/part/a%2Fb%20c?pi=a%2Bb%3D', '/prod/cs/part/a%2Fb%20c?pi=a%2Bb%3D'],
+    ['GET', '/api/cs/category/Passive/Resistors', '/prod/cs/category/Passive%2FResistors'],
+    ['GET', '/api/cyclops_search/search?q=LM358', '/prod/cyclops_search/search?q=LM358'],
+    ['POST', '/api/inventory/quantities', '/dev/inventory/quantities'],
+  ]) {
+    const result = await call(port, path, method, { 'x-vercel-forwarded-for': '203.0.113.8' });
+    assert.equal(result.status, 200, path);
+    assert.equal(JSON.parse(result.body).path, expected);
+  }
 });
 
 test('only public catalog routes and the quantity lookup are in scope', () => {
@@ -383,20 +453,27 @@ test('unrelated APIs retain external rewrites while catalog paths reach the sign
   assert.ok(fs.existsSync(require.resolve('../api/contact-download')));
   assert.ok(config.functions['api/part-prerender.js']);
   assert.ok(config.functions['api/contact-download.js']);
-  assert.equal(config.functions['api/\\[...path\\].js'].maxDuration, 40);
+  assert.equal(config.functions['api/catalog-proxy.js'].maxDuration, 40);
   assert.equal(config.functions['api/part-prerender.js'].maxDuration, 40);
-  const passthrough = config.rewrites.filter((route) => /^https?:/.test(route.destination))
-    .map((route) => new RegExp(`^${route.source.replace(':path', '')}$`));
-  assert.equal(passthrough.length, 2);
+  const apiRoutes = config.rewrites.filter((route) => route.source.startsWith('/api/'));
+  const matchRoute = (path) => apiRoutes.find((route) => new RegExp(
+    `^${route.source.replace(':path*', '(.*)').replace(':path', '').replace(':catalogPath', '')}$`
+  ).test(path));
   for (const path of [
     '/api/user', '/api/cart', '/api/orders', '/api/admin/users',
     '/api/vendor/V1', '/api/componentcrm/v2/contacts', '/api/cs/overrides',
     '/api/inventory/upload-url', '/api/batch/status', '/api/parts', '/api/search',
-  ]) assert.equal(passthrough.some((pattern) => pattern.test(path)), true, path);
+  ]) assert.match(matchRoute(path).destination, /^https:/, path);
   for (const path of [
     '/api/cs/search', '/api/cs/part/a%2Fb', '/api/cs/categories',
     '/api/cs/manufacturers', '/api/cs/category/Passive/Resistors',
     '/api/cyclops_search/search', '/api/inventory/quantities',
-    '/api/part-prerender', '/api/contact-download',
-  ]) assert.equal(passthrough.some((pattern) => pattern.test(path)), false, path);
+  ]) {
+    const route = matchRoute(path);
+    assert.match(route.destination, /^\/api\/catalog-proxy\?/, path);
+    assert.ok(fs.existsSync(require.resolve('../api/catalog-proxy')));
+  }
+  for (const path of ['/api/part-prerender', '/api/contact-download', '/api/catalog-proxy']) {
+    assert.equal(matchRoute(path), undefined, path);
+  }
 });

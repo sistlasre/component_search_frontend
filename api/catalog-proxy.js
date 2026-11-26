@@ -28,6 +28,33 @@ function filterHeaders(headers) {
   return result;
 }
 
+function requestTarget(req) {
+  const queryAt = req.url.indexOf('?');
+  const pathname = queryAt < 0 ? req.url : req.url.slice(0, queryAt);
+  const rawQuery = queryAt < 0 ? '' : req.url.slice(queryAt + 1);
+  // Vercel may expose either the browser URL or the internal rewrite URL.
+  // Keep original query bytes whenever present and never forward routing metadata.
+  const query = rawQuery.split('&').filter((entry) =>
+    decodeURIComponent(entry.split('=', 1)[0]) !== '__catalog_path').join('&');
+  if (pathname !== '/api/catalog-proxy') {
+    return backendTarget(pathname + (query ? `?${query}` : ''));
+  }
+  const values = new URLSearchParams(rawQuery).getAll('__catalog_path');
+  const metadata = values.length ? (values.length === 1 ? values[0] : null)
+    : req.query && req.query.__catalog_path;
+  if (typeof metadata !== 'string') throw new Error('Missing catalog route');
+  let rawPath;
+  if (/^\/(?:cs|cyclops_search)\/(?:categories|manufacturers|search)$/.test(metadata) ||
+      metadata === '/inventory/quantities') {
+    rawPath = metadata;
+  } else {
+    const match = metadata.match(/^(\/(?:cs|cyclops_search)\/(?:category|part)\/)(.+)$/);
+    if (!match) throw new Error('Invalid catalog route');
+    rawPath = match[1] + encodeURIComponent(match[2]);
+  }
+  return backendTarget(`/api${rawPath}${query ? `?${query}` : ''}`);
+}
+
 function backendTarget(url) {
   // Keep the encoded path unchanged for both the wire and the signature.
   // Only the query and the API Gateway stage are excluded from the signature.
@@ -71,7 +98,7 @@ function createProxy(request = https.request) {
   return async function proxy(req, res) {
     let target;
     try {
-      target = backendTarget(req.url);
+      target = requestTarget(req);
     } catch {
       return unavailable(res, 400, 'Invalid API path');
     }
@@ -130,5 +157,6 @@ function createProxy(request = https.request) {
 module.exports = createProxy();
 module.exports.createProxy = createProxy;
 module.exports.backendTarget = backendTarget;
+module.exports.requestTarget = requestTarget;
 module.exports.filterHeaders = filterHeaders;
 module.exports.publicLocation = publicLocation;
