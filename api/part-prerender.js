@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const { signHeaders, unavailable } = require('../lib/rate-limit');
+const { logCatalogFailure } = require('../lib/catalog-diagnostics');
 
 const API_BASE = 'https://obkg1pw61g.execute-api.us-west-2.amazonaws.com/prod/cs';
 const BASE_URL = 'https://www.componentsearch.com';
@@ -13,6 +14,11 @@ function escapeAttr(str) {
     .replace(/>/g, '&gt;');
 }
 
+function scriptJson(value) {
+  return JSON.stringify(value).replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e').replace(/&/g, '\\u0026');
+}
+
 function escapeHtml(str) {
   return String(str)
     .replace(/&/g, '&amp;')
@@ -21,12 +27,20 @@ function escapeHtml(str) {
 }
 
 module.exports = async (req, res) => {
+  const startedAt = Date.now();
+  let phase = 'template';
+  let upstreamStatus;
+  let upstreamRequestId;
+  const logFailure = (error) => logCatalogFailure({
+    route: 'part-prerender', phase, startedAt, upstreamStatus, upstreamRequestId, error,
+  });
   // Read the CRA-built index.html template.
   const htmlPath = path.join(process.cwd(), 'build', 'index.html');
   let html;
   try {
     html = fs.readFileSync(htmlPath, 'utf8');
-  } catch {
+  } catch (error) {
+    logFailure(error);
     return unavailable(res);
   }
 
@@ -37,21 +51,30 @@ module.exports = async (req, res) => {
 
   try {
     const rawPath = `/cs/part/${encodeURIComponent(partId)}`;
+    phase = 'signing';
+    const headers = signHeaders({ ip: '127.0.0.1', kind: 'prerender', method: 'GET', rawPath });
+    phase = 'upstream';
     const apiRes = await fetch(`${API_BASE}/part/${encodeURIComponent(partId)}`, {
       method: 'GET',
-      headers: signHeaders({ ip: '127.0.0.1', kind: 'prerender', method: 'GET', rawPath }),
+      headers,
       signal: AbortSignal.timeout(29000),
       redirect: 'manual',
     });
+    upstreamStatus = apiRes.status;
+    upstreamRequestId = apiRes.headers?.get('apigw-requestid') ||
+      apiRes.headers?.get('x-amzn-requestid');
     if (apiRes.status === 404) return unavailable(res, 404, 'Part not found');
     if (!apiRes.ok) throw new Error(`API responded ${apiRes.status}`);
+    phase = 'decode';
     const apiData = await apiRes.json();
+    phase = 'validation';
     if (!apiData || !apiData.part_data || typeof apiData.part_data !== 'object' ||
         Array.isArray(apiData.part_data) || Object.keys(apiData.part_data).length === 0) {
       throw new Error('Invalid part response');
     }
 
     const raw = apiData.part_data || {};
+    phase = 'render';
     const pricingInfo = apiData.part_pricing_info || [];
     const imageUrl = apiData.part_image_url || '';
 
@@ -221,20 +244,25 @@ module.exports = async (req, res) => {
       `<meta property="og:url" content="${escapeAttr(pageUrl)}" />`,
       `<meta property="twitter:image" content="${escapeAttr(fullImageUrl)}" />`,
       `<link rel="canonical" href="${escapeAttr(pageUrl)}" />`,
-      `<script type="application/ld+json">${JSON.stringify(product)}</script>`,
-      `<script type="application/ld+json">${JSON.stringify(breadcrumbList)}</script>`,
+      `<script type="application/ld+json">${scriptJson(product)}</script>`,
+      `<script type="application/ld+json">${scriptJson(breadcrumbList)}</script>`,
+      // Escape HTML parser delimiters so catalog strings cannot close the script.
+      `<script id="__PART_DATA__" type="application/json">${scriptJson({
+        partId, fetchedAt: Date.now(), data: apiData,
+      })}</script>`,
     ].join('\n    ');
 
     html = html.replace('</head>', `    ${injected}\n  </head>`);
-  } catch {
+  } catch (error) {
+    logFailure(error);
     // A backend outage must not become cached, generic SEO HTML.
     return unavailable(res);
   }
 
-  // Cache on Vercel's CDN for 1 hour, serve stale up to 24h while revalidating.
+  // Keep the last good page available during transient upstream failures.
   res.setHeader(
     'Cache-Control',
-    's-maxage=3600, stale-while-revalidate=86400'
+    'public, max-age=0, s-maxage=3600, stale-while-revalidate=86400, stale-if-error=86400'
   );
   res.setHeader('Content-Type', 'text/html');
   res.send(html);

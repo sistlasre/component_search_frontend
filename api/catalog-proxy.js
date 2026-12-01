@@ -2,6 +2,7 @@ const https = require('node:https');
 const { pipeline } = require('node:stream');
 const { clientIp, signHeaders, unavailable } = require('../lib/rate-limit');
 const { isCatalogRequest } = require('../lib/catalog-scope');
+const { logCatalogFailure } = require('../lib/catalog-diagnostics');
 
 const HOP_HEADERS = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
@@ -108,6 +109,13 @@ function publicLocation(value, target) {
 
 function createProxy(request = https.request) {
   return async function proxy(req, res) {
+    const startedAt = Date.now();
+    const logFailure = (phase, error, response) => logCatalogFailure({
+      route: 'catalog-proxy', phase, startedAt, error,
+      upstreamStatus: response?.statusCode,
+      upstreamRequestId: response?.headers?.['apigw-requestid'] ||
+        response?.headers?.['x-amzn-requestid'],
+    });
     let target;
     try {
       target = requestTarget(req);
@@ -123,7 +131,8 @@ function createProxy(request = https.request) {
           ? signHeaders({ ip: clientIp(req), method: req.method, rawPath: target.rawPath })
           : {}),
       };
-    } catch {
+    } catch (error) {
+      logFailure('signing', error);
       return unavailable(res);
     }
     // Unrelated requests do not depend on the signing secret or inherit
@@ -141,6 +150,9 @@ function createProxy(request = https.request) {
           method: req.method,
           headers,
         }, (response) => {
+          if (response.statusCode >= 500 || response.statusCode === 429) {
+            logFailure('upstream', undefined, response);
+          }
           res.statusCode = response.statusCode;
           for (const [name, value] of Object.entries(filterHeaders(response.headers))) {
             if (!protectedRequest || !['cache-control', 'cdn-cache-control', 'vercel-cdn-cache-control'].includes(name)) {
@@ -150,7 +162,8 @@ function createProxy(request = https.request) {
           pipeline(response, res, () => resolve());
         });
         upstream.setTimeout(29000, () => upstream.destroy(new Error('Upstream timeout')));
-        upstream.on('error', () => {
+        upstream.on('error', (error) => {
+          logFailure('transport', error);
           if (!res.headersSent) unavailable(res);
           else res.destroy();
           resolve();
@@ -159,7 +172,8 @@ function createProxy(request = https.request) {
         // Forward the raw stream rather than serializing Vercel's parsed body.
         pipeline(req, upstream, () => {});
       });
-    } catch {
+    } catch (error) {
+      logFailure('transport', error);
       if (!res.headersSent) unavailable(res);
       else res.destroy();
     }

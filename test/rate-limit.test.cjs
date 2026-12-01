@@ -77,6 +77,60 @@ test('signature matches the exact newline contract, uppercase method, encoded st
   assert.equal(headers['x-rate-limit-ip'], '2001:db8::1');
 });
 
+test('prerender embedded catalog data cannot break out of script elements', async (t) => {
+  env(t);
+  const value = '</script><script>alert("catalog")</script>&';
+  t.mock.method(fs, 'readFileSync', () => '<html><head><title>Default</title></head></html>');
+  t.mock.method(global, 'fetch', async () => ({
+    ok: true, status: 200,
+    json: async () => ({ part_data: { part_number: value } }),
+  }));
+  const res = response();
+  await prerender({ query: { partId: 'abc' } }, res);
+  assert.equal(res.statusCode, 200);
+  const scripts = [...res.text().matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)];
+  assert.equal(scripts.length, 3);
+  for (const [, body] of scripts) {
+    assert.doesNotMatch(body, /[<>&]/);
+    assert.doesNotThrow(() => JSON.parse(body));
+  }
+  assert.equal(JSON.parse(scripts[2][1]).data.part_data.part_number, value);
+});
+
+test('prerender diagnostics distinguish upstream, payload and timeout failures without logging secrets', async (t) => {
+  env(t);
+  t.mock.method(fs, 'readFileSync', () => '<html><head></head></html>');
+  const logs = t.mock.method(console, 'error', () => {});
+  for (const [phase, status, error] of [
+    ['upstream', 503, null],
+    ['decode', 200, new SyntaxError('private upstream body')],
+    ['upstream', undefined, Object.assign(new Error('private transport detail'), { name: 'TimeoutError' })],
+  ]) {
+    const mock = t.mock.method(global, 'fetch', async () => {
+      if (status === undefined) throw error;
+      return {
+        ok: status === 200, status,
+        headers: new Headers({ 'apigw-requestid': 'upstream-test-id' }),
+        json: async () => { throw error; },
+      };
+    });
+    const res = response();
+    await prerender({ query: { partId: 'abc' } }, res);
+    assert.equal(res.statusCode, 503);
+    const raw = logs.mock.calls.at(-1).arguments[0];
+    const record = JSON.parse(raw);
+    assert.equal(record.event, 'catalog_failure');
+    assert.equal(record.phase, phase);
+    assert.equal(record.upstreamStatus, status);
+    assert.ok(record.elapsedMs >= 0);
+    if (status !== undefined) assert.equal(record.upstreamRequestId, 'upstream-test-id');
+    else assert.equal(record.errorType, 'TimeoutError');
+    assert.equal(raw.includes(secret), false);
+    assert.doesNotMatch(raw, /private|x-rate-limit-signature/);
+    mock.mock.restore();
+  }
+});
+
 test('Vercel captures never become filters and query-object filters/pagination survive', () => {
   for (const prefix of ['cs', 'cyclops_search']) {
     const target = requestTarget({
@@ -467,6 +521,11 @@ test('prerender signs an encoded stage-free GET, renders success, and caches onl
   assert.equal(res.statusCode, 200);
   assert.match(res.text(), /ABC - Maker/);
   assert.match(res.headers['cache-control'], /s-maxage=3600/);
+  assert.match(res.headers['cache-control'], /stale-if-error=86400/);
+  const initial = JSON.parse(res.text().match(/id="__PART_DATA__" type="application\/json">([\s\S]*?)<\/script>/)[1]);
+  assert.equal(initial.partId, 'a/b c');
+  assert.equal(initial.data.part_data.part_number, 'ABC');
+  assert.ok(Number.isFinite(initial.fetchedAt));
 });
 
 test('prerender backend failures/invalid JSON return no-store 503, actual 404 stays 404', async (t) => {

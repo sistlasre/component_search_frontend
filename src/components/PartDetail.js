@@ -7,6 +7,7 @@ import { Helmet } from 'react-helmet-async';
 import SEO from './SEO';
 import { fetchPartDetails } from '../services/api';
 import { transformPartData } from '../utils/dataTransformers';
+import { readPrerenderPartData } from '../utils/prerenderData';
 import { useCart } from '../context/CartContext';
 import { useAuth } from '../context/AuthContext';
 import { apiService } from '../services/userManagementService';
@@ -287,7 +288,7 @@ const PartDetail = () => {
       // Reset any selected specs when navigating to a new part.
       setSelectedSpecs({});
       try {
-        const apiData = await fetchPartDetails(partId, pi);
+        const apiData = readPrerenderPartData(partId, pi) || await fetchPartDetails(partId, pi);
         const transformedData = transformPartData(apiData, partId.split("__")[0]);
         setPart(transformedData);
       } catch (error) {
